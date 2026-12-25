@@ -1,0 +1,803 @@
+// Torq — database schema
+// Auth is handled by Supabase Auth (auth.users). A Profile may exist without a login
+// (e.g. a member the owner added); Profile.userId links it to a Supabase auth user when it has one.
+// Every gym-owned record carries gymId so gyms never see each other's data.
+
+generator client {
+  provider        = "prisma-client-js"
+  // Load related records in ONE SQL query (joins) instead of one per relation:
+  // roughly halves page data time on our hosted database.
+  previewFeatures = ["relationJoins"]
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+enum Role {
+  PLATFORM_ADMIN
+  OWNER
+  TRAINER
+  MEMBER
+}
+
+enum Gender {
+  MALE
+  FEMALE
+  OTHER
+}
+
+enum FitnessGoal {
+  FAT_LOSS
+  MUSCLE_GAIN
+  STRENGTH
+  ENDURANCE
+  GENERAL_FITNESS
+}
+
+enum DietPreference {
+  VEG
+  NON_VEG
+  EGGETARIAN
+  VEGAN
+  JAIN
+}
+
+enum MealType {
+  BREAKFAST
+  LUNCH
+  DINNER
+  SNACK
+}
+
+enum MuscleGroup {
+  CHEST
+  BACK
+  SHOULDERS
+  BICEPS
+  TRICEPS
+  LEGS
+  GLUTES
+  CORE
+  CARDIO
+  FULL_BODY
+}
+
+enum MembershipStatus {
+  ACTIVE
+  EXPIRED
+  FROZEN
+  CANCELLED
+}
+
+model Gym {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String
+  slug      String   @unique // used for gym's portal URL: torq.app/<slug>
+  phone     String?
+  address   String?
+  city      String?
+  logoUrl   String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Fees: days after expiry before a member is deactivated (owner picks 3-5)
+  graceDays Int       @default(3)
+  sweptOn   DateTime? @db.Date // day the daily membership sweep last ran
+
+  // Referral program (owner opt-in)
+  referralEnabled    Boolean @default(false)
+  referralMinClients Int     @default(5)
+  referralTiers      Json? // null = defaults (see lib/referrals.ts)
+  trainerRewardType  String  @default("NONE") // NONE | PERCENT | FIXED
+  trainerRewardValue Int     @default(0) // % of first payment, or ₹
+
+  // Payments & attendance
+  upiId        String? // e.g. gymname@okhdfcbank; members pay straight to the gym
+  gstin        String? // printed on invoices when set
+  invoiceSeq   Int     @default(0) // last invoice number issued
+  checkinToken String  @default(dbgenerated("gen_random_uuid()")) @db.Uuid // in the desk QR; owner can rotate it
+
+  // Branding
+  brandAccent   String? // one of the theme accents (lib/theme.ts); members' default colour
+  logoUpdatedAt DateTime? // cache-busts /api/gym-logo/<id>?v=...
+  logo          GymLogo?
+
+  // Torq subscription (what the gym pays Torq; see lib/saas.ts)
+  saasPlan         String    @default("PRO") // STARTER | PRO | ELITE (chosen or trial plan)
+  billingCycle     String    @default("MONTHLY") // MONTHLY | YEARLY
+  subStatus        String    @default("TRIAL") // TRIAL | PENDING | SCHEDULED | ACTIVE | PAST_DUE | CANCELLED | ENDED
+  trialEndsAt      DateTime  @default(dbgenerated("(now() + '14 days'::interval)"))
+  currentPeriodEnd DateTime? // paid until (from Razorpay)
+  razorpaySubId    String?   @unique
+  isDemo           Boolean   @default(false) // the public demo gym: never locked, reset daily
+
+  // Gym-to-gym referral: the referred gym gets a 30-day trial, the referrer a free month
+  referredById      String?       @db.Uuid
+  referredBy        Gym?          @relation("GymReferrals", fields: [referredById], references: [id], onDelete: SetNull)
+  referredGyms      Gym[]         @relation("GymReferrals")
+  referralRewardAt  DateTime? // when the referrer was rewarded for this gym
+  referralRewardDue Boolean       @default(false) // referrer was already paying: refund a month by hand
+  saasPayments      SaasPayment[]
+
+  // Verified business details (checked by the Torq API at signup / in Settings)
+  pincode      String?
+  state        String?
+  addressCheck String? // VERIFIED | MISMATCH | UNVERIFIED (pincode service down)
+  gstVerified  Boolean @default(false) // GSTIN format, checksum and state code passed
+
+  // Duplicate-account signals (normalised; compared when a new gym signs up)
+  ownerEmailNorm String?
+  phoneNorm      String? // last 10 digits
+  pan            String? // from the GSTIN
+  addressKey     String? // normalised address + pincode
+  signupIpHash   String?
+  riskStatus     String  @default("OK") // OK | FLAGGED | BLOCKED (trial refused: matched an expired trial)
+  riskNotes      String?
+
+  // Superadmin control
+  suspendedAt          DateTime?
+  suspendReason        String?
+  memberLimitOverride  Int? // null = plan default; -1 = unlimited
+  aiTokenLimitOverride Int? // monthly tokens; null = plan default
+  overageMode          String    @default("BLOCK") // BLOCK at the limit, or CHARGE for extra usage
+  overageMemberPaise   Int? // per extra member per month; null = platform default
+  overageTokenPaise    Int? // per extra 1,000 AI tokens; null = platform default
+
+  aiUsage        AiUsage[]
+  overageCharges OverageCharge[]
+  billingIntents BillingIntent[]
+  usageSnapshots UsageSnapshot[]
+
+  profiles        Profile[]
+  membershipPlans MembershipPlan[]
+  memberships     Membership[]
+  dailyLogs       DailyLog[]
+  foodEntries     FoodEntry[]
+  mealPlans       MealPlan[]
+  notifications   Notification[]
+  exercises       Exercise[]
+  workoutPlans    WorkoutPlan[]
+  workoutLogs     WorkoutLog[]
+  offers          Offer[]
+  referrals       Referral[]
+  ratings         TrainerRating[]
+  whatsapps       WhatsAppMessage[]
+  checkIns        CheckIn[]
+  measurements    BodyMeasurement[]
+  progressPhotos  ProgressPhoto[]
+
+  @@index([ownerEmailNorm])
+  @@index([phoneNorm])
+  @@index([pan])
+  @@index([addressKey])
+}
+
+model Profile {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String?  @unique @db.Uuid // Supabase auth.users.id, when this person can log in
+  gymId     String?  @db.Uuid
+  role      Role     @default(MEMBER)
+  fullName  String
+  email     String?
+  phone     String?
+  avatarUrl String?
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Member fitness details
+  gender         Gender?
+  dateOfBirth    DateTime?       @db.Date
+  heightCm       Float?
+  weightKg       Float?
+  goal           FitnessGoal?
+  dietPreference DietPreference?
+  healthNotes    String? // injuries, conditions, allergies
+
+  // Daily targets (set by trainer/owner; sensible defaults are computed when empty)
+  calorieGoal  Int?
+  proteinGoalG Int?
+  waterGoalMl  Int?
+  stepGoal     Int?
+
+  // Day the daily notification check last ran for this person (once per day)
+  notifiedOn DateTime? @db.Date
+
+  // Bumped on every photo upload; used to cache-bust /api/photo/<id>?v=...
+  photoUpdatedAt DateTime?
+
+  // Latest note from the trainer, shown on the member's home screen
+  coachNote   String?
+  coachNoteAt DateTime?
+
+  // AI tokens this person may use per day; null = platform default for their role
+  aiDailyTokenLimit Int?
+
+  // Trainer assignment (members point to their trainer)
+  trainerId String?   @db.Uuid
+  trainer   Profile?  @relation("TrainerClients", fields: [trainerId], references: [id])
+  clients   Profile[] @relation("TrainerClients")
+
+  gym            Gym?              @relation(fields: [gymId], references: [id], onDelete: Cascade)
+  memberships    Membership[]
+  dailyLogs      DailyLog[]
+  foodEntries    FoodEntry[]
+  mealPlan       MealPlan?
+  photo          ProfilePhoto?
+  ratingsGiven   TrainerRating[]   @relation("RatingMember")
+  ratingsGot     TrainerRating[]   @relation("RatingTrainer")
+  referralsMade  Referral[]        @relation("ReferralTrainer")
+  referredBy     Referral?         @relation("ReferralMember")
+  whatsapps      WhatsAppMessage[]
+  notifications  Notification[]
+  workoutPlans   WorkoutPlan[]     @relation("PlanMember")
+  workoutLogs    WorkoutLog[]
+  checkIns       CheckIn[]
+  measurements   BodyMeasurement[]
+  progressPhotos ProgressPhoto[]
+  aiUsage        AiUsage[]
+
+  @@unique([gymId, email])
+  @@index([gymId, role])
+  @@index([trainerId])
+}
+
+model MembershipPlan {
+  id             String   @id @default(uuid()) @db.Uuid
+  gymId          String   @db.Uuid
+  name           String // e.g. "Monthly", "Quarterly"
+  durationMonths Int
+  priceInr       Int
+  description    String?
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+
+  gym         Gym          @relation(fields: [gymId], references: [id], onDelete: Cascade)
+  memberships Membership[]
+
+  @@index([gymId])
+}
+
+model Membership {
+  id        String           @id @default(uuid()) @db.Uuid
+  gymId     String           @db.Uuid
+  memberId  String           @db.Uuid
+  planId    String           @db.Uuid
+  startDate DateTime         @db.Date
+  endDate   DateTime         @db.Date
+  status    MembershipStatus @default(ACTIVE)
+  createdAt DateTime         @default(now())
+
+  // Pricing at the time of sale
+  listPriceInr Int?
+  discountInr  Int     @default(0)
+  pricePaidInr Int?
+  discountNote String? // "Diwali offer 20%", "Referral by Ravi (45%)", "Owner discount"
+  offerId      String? @db.Uuid
+  referralId   String? @unique @db.Uuid
+
+  // Payment: null paidAt = not collected yet
+  paidAt           DateTime?
+  paymentMethod    String? // CASH | UPI | CARD | BANK
+  invoiceNo        Int? // per gym, assigned when paid
+  paymentClaimedAt DateTime? // member tapped "I've paid" (UPI), owner to confirm
+
+  gym      Gym            @relation(fields: [gymId], references: [id], onDelete: Cascade)
+  member   Profile        @relation(fields: [memberId], references: [id], onDelete: Cascade)
+  plan     MembershipPlan @relation(fields: [planId], references: [id])
+  offer    Offer?         @relation(fields: [offerId], references: [id], onDelete: SetNull)
+  referral Referral?      @relation(fields: [referralId], references: [id], onDelete: SetNull)
+
+  @@unique([gymId, invoiceNo])
+  @@index([gymId, status])
+  @@index([memberId, status, endDate])
+  @@index([gymId, paidAt])
+}
+
+model CheckIn {
+  id       String   @id @default(uuid()) @db.Uuid
+  gymId    String   @db.Uuid
+  memberId String   @db.Uuid
+  date     DateTime @db.Date // IST day
+  at       DateTime @default(now())
+  method   String   @default("QR") // QR | DESK
+
+  gym    Gym     @relation(fields: [gymId], references: [id], onDelete: Cascade)
+  member Profile @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@unique([memberId, date])
+  @@index([gymId, date])
+}
+
+/// One row per member per day: water, steps, workout, weight, energy.
+model DailyLog {
+  id          String   @id @default(uuid()) @db.Uuid
+  gymId       String   @db.Uuid
+  memberId    String   @db.Uuid
+  date        DateTime @db.Date
+  waterMl     Int      @default(0)
+  steps       Int      @default(0)
+  workoutDone Boolean  @default(false)
+  weightKg    Float?
+  energy      Int? // 1 (drained) .. 5 (great)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  gym    Gym     @relation(fields: [gymId], references: [id], onDelete: Cascade)
+  member Profile @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@unique([memberId, date])
+  @@index([gymId, date])
+}
+
+/// Something a member ate.
+model FoodEntry {
+  id         String   @id @default(uuid()) @db.Uuid
+  gymId      String   @db.Uuid
+  memberId   String   @db.Uuid
+  date       DateTime @db.Date
+  meal       MealType
+  name       String
+  quantity   String? // e.g. "2 rotis", "1 katori"
+  calories   Int
+  proteinG   Float    @default(0)
+  carbsG     Float    @default(0)
+  fatG       Float    @default(0)
+  // Set when logged from the member's meal plan ("Ate this"), to tick the item off.
+  planItemId String?  @db.Uuid
+  createdAt  DateTime @default(now())
+
+  gym      Gym           @relation(fields: [gymId], references: [id], onDelete: Cascade)
+  member   Profile       @relation(fields: [memberId], references: [id], onDelete: Cascade)
+  planItem MealPlanItem? @relation(fields: [planItemId], references: [id], onDelete: SetNull)
+
+  @@unique([memberId, date, planItemId]) // a plan item is logged at most once a day (NULLs = free logs, unlimited)
+  @@index([memberId, date])
+}
+
+/// A member's daily meal plan (one per member), built by their trainer/owner.
+model MealPlan {
+  id        String   @id @default(uuid()) @db.Uuid
+  gymId     String   @db.Uuid
+  memberId  String   @unique @db.Uuid
+  name      String
+  notes     String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  gym    Gym            @relation(fields: [gymId], references: [id], onDelete: Cascade)
+  member Profile        @relation(fields: [memberId], references: [id], onDelete: Cascade)
+  items  MealPlanItem[]
+}
+
+/// One food in a meal plan. Nutrition is a snapshot (per the whole portion).
+model MealPlanItem {
+  id       String   @id @default(uuid()) @db.Uuid
+  planId   String   @db.Uuid
+  meal     MealType
+  order    Int
+  name     String
+  quantity String? // "2 rotis", "1 katori"
+  calories Int
+  proteinG Float    @default(0)
+  carbsG   Float    @default(0)
+  fatG     Float    @default(0)
+
+  plan    MealPlan    @relation(fields: [planId], references: [id], onDelete: Cascade)
+  entries FoodEntry[]
+
+  @@index([planId, meal, order])
+}
+
+/// In-app notification for one person (member, trainer or owner).
+model Notification {
+  id          String    @id @default(uuid()) @db.Uuid
+  gymId       String    @db.Uuid
+  recipientId String    @db.Uuid
+  kind        String // e.g. "coach_note", "streak", "renewals_due" (drives the icon)
+  title       String
+  body        String?
+  href        String? // where tapping it goes
+  key         String? // dedupe key: the same key is only ever sent once per person
+  readAt      DateTime?
+  createdAt   DateTime  @default(now())
+
+  gym       Gym     @relation(fields: [gymId], references: [id], onDelete: Cascade)
+  recipient Profile @relation(fields: [recipientId], references: [id], onDelete: Cascade)
+
+  @@unique([recipientId, key])
+  @@index([recipientId, createdAt])
+}
+
+/// Exercise library. gymId null = Torq's built-in library (identified by key);
+/// otherwise a gym's own custom exercise.
+model Exercise {
+  id           String      @id @default(uuid()) @db.Uuid
+  gymId        String?     @db.Uuid
+  key          String?     @unique // stable id for built-in exercises, e.g. "barbell-bench-press"
+  name         String
+  muscle       MuscleGroup
+  equipment    String? // "Barbell", "Dumbbell", "Machine", "Bodyweight", ...
+  instructions String?
+  createdAt    DateTime    @default(now())
+
+  gym     Gym?              @relation(fields: [gymId], references: [id], onDelete: Cascade)
+  planned PlannedExercise[]
+  sets    SetLog[]
+
+  @@index([gymId, muscle])
+}
+
+/// A weekly workout plan. memberId set = that member's plan;
+/// isTemplate = reusable template (gymId null = Torq's built-in templates).
+model WorkoutPlan {
+  id         String   @id @default(uuid()) @db.Uuid
+  gymId      String?  @db.Uuid
+  memberId   String?  @db.Uuid
+  key        String?  @unique // stable id for built-in templates
+  name       String
+  notes      String?
+  isTemplate Boolean  @default(false)
+  isActive   Boolean  @default(true)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  gym    Gym?         @relation(fields: [gymId], references: [id], onDelete: Cascade)
+  member Profile?     @relation("PlanMember", fields: [memberId], references: [id], onDelete: Cascade)
+  days   WorkoutDay[]
+
+  @@index([memberId, isActive])
+  @@index([gymId, isTemplate])
+}
+
+/// One training day of a plan, pinned to a weekday (1 = Monday ... 7 = Sunday).
+model WorkoutDay {
+  id      String @id @default(uuid()) @db.Uuid
+  planId  String @db.Uuid
+  weekday Int
+  title   String // e.g. "Push", "Legs", "Full body A"
+
+  plan      WorkoutPlan       @relation(fields: [planId], references: [id], onDelete: Cascade)
+  exercises PlannedExercise[]
+  logs      WorkoutLog[]
+
+  @@unique([planId, weekday])
+}
+
+model PlannedExercise {
+  id         String  @id @default(uuid()) @db.Uuid
+  dayId      String  @db.Uuid
+  exerciseId String  @db.Uuid
+  order      Int
+  sets       Int
+  reps       String // "10", "8-12", "30s"
+  weightKg   Float?
+  restSec    Int     @default(90)
+  notes      String?
+
+  day      WorkoutDay @relation(fields: [dayId], references: [id], onDelete: Cascade)
+  exercise Exercise   @relation(fields: [exerciseId], references: [id])
+
+  @@index([dayId, order])
+}
+
+/// A workout session a member did on a date.
+model WorkoutLog {
+  id         String    @id @default(uuid()) @db.Uuid
+  gymId      String    @db.Uuid
+  memberId   String    @db.Uuid
+  date       DateTime  @db.Date
+  dayId      String?   @db.Uuid
+  title      String
+  startedAt  DateTime  @default(now())
+  finishedAt DateTime?
+
+  gym    Gym         @relation(fields: [gymId], references: [id], onDelete: Cascade)
+  member Profile     @relation(fields: [memberId], references: [id], onDelete: Cascade)
+  day    WorkoutDay? @relation(fields: [dayId], references: [id], onDelete: SetNull)
+  sets   SetLog[]
+
+  @@unique([memberId, date, dayId]) // one session per plan day per date (safe against double taps)
+  @@index([memberId, date])
+}
+
+model SetLog {
+  id         String  @id @default(uuid()) @db.Uuid
+  logId      String  @db.Uuid
+  exerciseId String  @db.Uuid
+  setNumber  Int
+  weightKg   Float?
+  reps       Int?
+  done       Boolean @default(false)
+  isPr       Boolean @default(false)
+
+  log      WorkoutLog @relation(fields: [logId], references: [id], onDelete: Cascade)
+  exercise Exercise   @relation(fields: [exerciseId], references: [id], onDelete: Cascade)
+
+  @@unique([logId, exerciseId, setNumber])
+  @@index([exerciseId])
+}
+
+/// A profile photo (kept out of Profile so lists never load image bytes).
+model ProfilePhoto {
+  profileId String   @id @db.Uuid
+  data      Bytes
+  mime      String
+  updatedAt DateTime @updatedAt
+
+  profile Profile @relation(fields: [profileId], references: [id], onDelete: Cascade)
+}
+
+/// Festive / promotional offer: % or flat ₹ off, for a date range.
+model Offer {
+  id            String   @id @default(uuid()) @db.Uuid
+  gymId         String   @db.Uuid
+  name          String // "Diwali Dhamaka"
+  description   String?
+  discountType  String // PCT | FLAT
+  discountValue Int
+  planIds       String[] @db.Uuid // empty = all plans
+  startsOn      DateTime @db.Date
+  endsOn        DateTime @db.Date
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+
+  gym         Gym          @relation(fields: [gymId], references: [id], onDelete: Cascade)
+  memberships Membership[]
+
+  @@index([gymId, endsOn])
+}
+
+/// A trainer's referral of a prospective member, with an approved discount.
+model Referral {
+  id               String   @id @default(uuid()) @db.Uuid
+  gymId            String   @db.Uuid
+  trainerId        String   @db.Uuid
+  name             String
+  phone            String
+  planId           String   @db.Uuid // the plan the discount is for
+  discountPct      Int // 100 = free
+  status           String   @default("PENDING") // PENDING | USED | CANCELLED
+  memberId         String?  @unique @db.Uuid // once they join
+  trainerRewardInr Int?
+  rewardPaid       Boolean  @default(false)
+  createdAt        DateTime @default(now())
+
+  gym        Gym         @relation(fields: [gymId], references: [id], onDelete: Cascade)
+  trainer    Profile     @relation("ReferralTrainer", fields: [trainerId], references: [id], onDelete: Cascade)
+  member     Profile?    @relation("ReferralMember", fields: [memberId], references: [id], onDelete: SetNull)
+  membership Membership?
+
+  @@index([gymId, status])
+  @@index([trainerId])
+}
+
+/// A member's rating of what their trainer gives them.
+model TrainerRating {
+  id        String   @id @default(uuid()) @db.Uuid
+  gymId     String   @db.Uuid
+  trainerId String   @db.Uuid
+  memberId  String   @db.Uuid
+  target    String // COACHING | WORKOUT_PLAN | MEAL_PLAN
+  stars     Int
+  comment   String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  gym     Gym     @relation(fields: [gymId], references: [id], onDelete: Cascade)
+  trainer Profile @relation("RatingTrainer", fields: [trainerId], references: [id], onDelete: Cascade)
+  member  Profile @relation("RatingMember", fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@unique([memberId, trainerId, target]) // one rating per thing; re-rating updates it
+  @@index([trainerId])
+}
+
+/// Outgoing WhatsApp message: sent automatically (Business API) or queued
+/// for the owner to send with one tap.
+model WhatsAppMessage {
+  id        String    @id @default(uuid()) @db.Uuid
+  gymId     String    @db.Uuid
+  memberId  String    @db.Uuid
+  kind      String // FEE_DUE | EXPIRED | DEACTIVATED
+  phone     String
+  body      String
+  key       String // dedupe: one message per member per event
+  status    String    @default("QUEUED") // QUEUED | SENT | FAILED | MANUAL
+  error     String?
+  sentAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  gym    Gym     @relation(fields: [gymId], references: [id], onDelete: Cascade)
+  member Profile @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@unique([memberId, key])
+  @@index([gymId, status])
+}
+
+// Tape measurements; one entry per member per day (re-saving the same day overwrites).
+model BodyMeasurement {
+  id         String   @id @default(uuid()) @db.Uuid
+  gymId      String   @db.Uuid
+  memberId   String   @db.Uuid
+  date       DateTime @db.Date
+  waistCm    Float?
+  chestCm    Float?
+  hipsCm     Float?
+  armCm      Float?
+  thighCm    Float?
+  bodyFatPct Float?
+  createdAt  DateTime @default(now())
+
+  gym    Gym     @relation(fields: [gymId], references: [id], onDelete: Cascade)
+  member Profile @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@unique([memberId, date])
+}
+
+// Private body photos: only the member and their assigned trainer can see them.
+model ProgressPhoto {
+  id        String   @id @default(uuid()) @db.Uuid
+  gymId     String   @db.Uuid
+  memberId  String   @db.Uuid
+  date      DateTime @db.Date
+  data      Bytes
+  mime      String
+  createdAt DateTime @default(now())
+
+  gym    Gym     @relation(fields: [gymId], references: [id], onDelete: Cascade)
+  member Profile @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@index([memberId, date])
+}
+
+// Kept out of Gym so the bytes never load with every profile query.
+model GymLogo {
+  gymId     String   @id @db.Uuid
+  data      Bytes
+  mime      String
+  updatedAt DateTime @updatedAt
+
+  gym Gym @relation(fields: [gymId], references: [id], onDelete: Cascade)
+}
+
+/// Razorpay plan ids, created on first use per tier and cycle (e.g. PRO_MONTHLY).
+model RazorpayPlan {
+  key       String   @id
+  planId    String   @unique
+  amount    Int // paise
+  createdAt DateTime @default(now())
+}
+
+/// Subscription payments gyms made to Torq (from Razorpay webhooks).
+model SaasPayment {
+  id                String    @id @default(uuid()) @db.Uuid
+  gymId             String    @db.Uuid
+  gym               Gym       @relation(fields: [gymId], references: [id], onDelete: Cascade)
+  razorpayPaymentId String    @unique
+  razorpaySubId     String
+  amountPaise       Int
+  plan              String
+  periodEnd         DateTime?
+  paidAt            DateTime  @default(now())
+
+  @@index([gymId, paidAt])
+}
+
+// ---------- Torq API (Django) tables ----------
+// Prisma owns the schema; the Django API in /api maps these with managed=False.
+
+/// A login. Replaces Supabase Auth. Profile.userId points here.
+model AuthUser {
+  id           String    @id @default(uuid()) @db.Uuid
+  email        String    @unique
+  passwordHash String // Django hasher format (pbkdf2_sha256$... or bcrypt$$2a$... imported from Supabase)
+  tokenVersion Int       @default(0) // bump to sign out everywhere
+  lastLoginAt  DateTime?
+  lastLoginIp  String?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @default(now()) @updatedAt
+}
+
+/// One AI request: who, which provider, how many tokens.
+model AiUsage {
+  id           String   @id @default(uuid()) @db.Uuid
+  gymId        String?  @db.Uuid
+  gym          Gym?     @relation(fields: [gymId], references: [id], onDelete: Cascade)
+  profileId    String?  @db.Uuid
+  profile      Profile? @relation(fields: [profileId], references: [id], onDelete: SetNull)
+  feature      String // workout_draft | meal_draft | coach_chat | ...
+  provider     String
+  model        String
+  inputTokens  Int      @default(0)
+  outputTokens Int      @default(0)
+  ok           Boolean  @default(true)
+  error        String?
+  createdAt    DateTime @default(now())
+
+  @@index([gymId, createdAt])
+  @@index([profileId, createdAt])
+}
+
+/// Superadmin settings (plan limits, AI provider, overage rates...). JSON per key.
+model PlatformSetting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @default(now()) @updatedAt
+}
+
+/// Something the superadmin should know (limit crossed, duplicate signup, payment failed...).
+model AdminAlert {
+  id        String    @id @default(uuid()) @db.Uuid
+  key       String    @unique // dedupe: the same alert is raised once
+  kind      String
+  severity  String    @default("info") // info | warning | critical
+  title     String
+  body      String?
+  gymId     String?   @db.Uuid
+  emailedAt DateTime?
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([createdAt])
+}
+
+/// Peak usage per gym per month, for limits and overage billing.
+model UsageSnapshot {
+  id          String   @id @default(uuid()) @db.Uuid
+  gymId       String   @db.Uuid
+  gym         Gym      @relation(fields: [gymId], references: [id], onDelete: Cascade)
+  period      String // YYYY-MM (IST)
+  peakMembers Int      @default(0)
+  updatedAt   DateTime @default(now()) @updatedAt
+
+  @@unique([gymId, period])
+}
+
+/// A charge for usage beyond the plan (or a manual charge), paid by Razorpay payment link.
+model OverageCharge {
+  id                String    @id @default(uuid()) @db.Uuid
+  gymId             String    @db.Uuid
+  gym               Gym       @relation(fields: [gymId], references: [id], onDelete: Cascade)
+  idempotencyKey    String    @unique // e.g. overage:<gym>:<period>; manual:<uuid>
+  period            String?
+  kind              String // OVERAGE | MANUAL
+  description       String
+  lines             Json? // [{label, quantity, unitPaise, amountPaise}]
+  amountPaise       Int
+  status            String    @default("PENDING") // PENDING | SENT | PAID | WAIVED | CANCELLED
+  razorpayLinkId    String?   @unique
+  razorpayLinkUrl   String?
+  razorpayPaymentId String?   @unique
+  createdBy         String? // superadmin email, or "system"
+  createdAt         DateTime  @default(now())
+  paidAt            DateTime?
+
+  @@index([gymId, createdAt])
+}
+
+/// A subscription checkout attempt. The idempotency key makes retries return the same checkout.
+model BillingIntent {
+  id             String   @id @default(uuid()) @db.Uuid
+  gymId          String   @db.Uuid
+  gym            Gym      @relation(fields: [gymId], references: [id], onDelete: Cascade)
+  idempotencyKey String   @unique
+  plan           String
+  cycle          String
+  razorpaySubId  String?
+  shortUrl       String?
+  status         String   @default("CREATING") // CREATING | CREATED | FAILED
+  error          String?
+  createdAt      DateTime @default(now())
+
+  @@index([gymId, createdAt])
+}
+
+/// Every Razorpay webhook event processed, so a retried event is never applied twice.
+model RazorpayEvent {
+  id          String   @id // X-Razorpay-Event-Id
+  event       String
+  processedAt DateTime @default(now())
+}
